@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>dynmaprs</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #1a1a2e; }
+#map { width: 100vw; height: 100vh; background: #16213e; }
+
+.controls {
+    position: absolute; top: 12px; right: 12px; z-index: 1000;
+    display: flex; flex-direction: column; gap: 8px;
+}
+
+.control-panel {
+    background: rgba(22, 33, 62, 0.95); border: 1px solid rgba(255,255,255,0.1);
+    border-radius: 8px; padding: 12px; color: #e2e8f0; backdrop-filter: blur(8px);
+    min-width: 180px;
+}
+.control-panel h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: #94a3b8; margin-bottom: 8px; }
+
+select {
+    width: 100%; padding: 6px 8px; background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.15);
+    border-radius: 4px; color: #e2e8f0; font-size: 13px; cursor: pointer; outline: none;
+}
+select:hover { border-color: rgba(255,255,255,0.3); }
+select option { background: #1a1a2e; }
+
+.coord-display {
+    position: absolute; bottom: 12px; left: 12px; z-index: 1000;
+    background: rgba(22, 33, 62, 0.9); border: 1px solid rgba(255,255,255,0.1);
+    border-radius: 6px; padding: 8px 14px; color: #94a3b8; font-size: 12px;
+    font-family: 'SF Mono', 'Cascadia Code', monospace; backdrop-filter: blur(8px);
+}
+
+.player-list {
+    max-height: 200px; overflow-y: auto; font-size: 12px;
+}
+.player-item {
+    display: flex; align-items: center; gap: 6px; padding: 4px 0;
+    border-bottom: 1px solid rgba(255,255,255,0.05);
+}
+.player-item:last-child { border: none; }
+.player-dot { width: 6px; height: 6px; border-radius: 50%; background: #22c55e; flex-shrink: 0; }
+.player-name { color: #e2e8f0; }
+.player-coords { color: #64748b; font-family: monospace; font-size: 10px; }
+
+.leaflet-container { background: #16213e !important; }
+
+.player-marker {
+    background: none; border: none;
+}
+.player-marker-inner {
+    width: 12px; height: 12px; background: #22c55e; border: 2px solid #fff;
+    border-radius: 50%; box-shadow: 0 0 8px rgba(34, 197, 94, 0.5);
+}
+</style>
+</head>
+<body>
+<div id="map"></div>
+
+<div class="controls">
+    <div class="control-panel">
+        <h3>Dimension</h3>
+        <select id="dim-select"></select>
+    </div>
+    <div class="control-panel">
+        <h3>Players</h3>
+        <div id="player-list" class="player-list">
+            <span style="color:#64748b;font-size:11px">Loading...</span>
+        </div>
+    </div>
+</div>
+
+<div class="coord-display" id="coords">X: 0, Z: 0</div>
+
+<script>
+const TILE_SIZE = 512;
+let currentDim = 'overworld';
+let map, tileLayer;
+let playerMarkers = {};
+let dimensions = [];
+
+// Minecraft CRS: 1 pixel = 1 block at max zoom
+// Regions are 512x512 blocks
+const MinecraftCRS = L.extend({}, L.CRS.Simple, {
+    transformation: new L.Transformation(1, 0, 1, 0)
+});
+
+function initMap() {
+    map = L.map('map', {
+        crs: MinecraftCRS,
+        center: [0, 0],
+        zoom: 0,
+        minZoom: -6,
+        maxZoom: 2,
+        zoomControl: true,
+        attributionControl: false,
+    });
+
+    setDimension(currentDim);
+
+    map.on('mousemove', (e) => {
+        const x = Math.floor(e.latlng.lng);
+        const z = Math.floor(e.latlng.lat);
+        document.getElementById('coords').textContent = `X: ${x}, Z: ${z}`;
+    });
+}
+
+function setDimension(dim) {
+    currentDim = dim;
+    if (tileLayer) map.removeLayer(tileLayer);
+
+    tileLayer = L.tileLayer('/tiles/' + dim + '/r.{x}.{y}.png', {
+        tileSize: TILE_SIZE,
+        minZoom: -6,
+        maxZoom: 2,
+        minNativeZoom: 0,
+        maxNativeZoom: 0,
+        noWrap: true,
+        errorTileUrl: '',
+    });
+
+    // Custom getTileUrl to handle Minecraft region coordinates
+    tileLayer.getTileUrl = function(coords) {
+        // At native zoom 0, tile coords map directly to region coords
+        const scale = Math.pow(2, coords.z);
+        const rx = Math.floor(coords.x / scale);
+        const rz = Math.floor(coords.y / scale);
+        return `/tiles/${dim}/${rx}/${rz}`;
+    };
+
+    tileLayer.addTo(map);
+}
+
+async function loadWorlds() {
+    try {
+        const res = await fetch('/api/worlds');
+        const data = await res.json();
+        dimensions = data.dimensions;
+
+        const select = document.getElementById('dim-select');
+        select.innerHTML = '';
+        dimensions.forEach(d => {
+            const opt = document.createElement('option');
+            opt.value = d.name;
+            opt.textContent = d.name + ` (${d.region_count} regions)`;
+            select.appendChild(opt);
+        });
+
+        if (dimensions.length > 0 && !dimensions.find(d => d.name === currentDim)) {
+            currentDim = dimensions[0].name;
+        }
+        select.value = currentDim;
+        setDimension(currentDim);
+
+        select.addEventListener('change', () => {
+            setDimension(select.value);
+        });
+    } catch (e) {
+        console.error('Failed to load worlds:', e);
+    }
+}
+
+async function updatePlayers() {
+    try {
+        const res = await fetch('/api/players');
+        const players = await res.json();
+
+        const listEl = document.getElementById('player-list');
+
+        // Filter players in current dimension
+        const dimPlayers = players.filter(p =>
+            p.dimension.endsWith(currentDim) || p.dimension === currentDim
+        );
+
+        if (players.length === 0) {
+            listEl.innerHTML = '<span style="color:#64748b;font-size:11px">No players</span>';
+        } else {
+            listEl.innerHTML = players.map(p => `
+                <div class="player-item">
+                    <div class="player-dot" style="background:${p.dimension.endsWith(currentDim) ? '#22c55e' : '#64748b'}"></div>
+                    <span class="player-name">${escapeHtml(p.uuid.substring(0, 8))}</span>
+                    <span class="player-coords">${Math.floor(p.x)}, ${Math.floor(p.z)}</span>
+                </div>
+            `).join('');
+        }
+
+        // Update markers - remove old ones
+        Object.keys(playerMarkers).forEach(uuid => {
+            if (!dimPlayers.find(p => p.uuid === uuid)) {
+                map.removeLayer(playerMarkers[uuid]);
+                delete playerMarkers[uuid];
+            }
+        });
+
+        // Add/update markers
+        dimPlayers.forEach(p => {
+            const latLng = [p.z, p.x]; // Leaflet uses [lat, lng] = [z, x] for us
+            if (playerMarkers[p.uuid]) {
+                playerMarkers[p.uuid].setLatLng(latLng);
+            } else {
+                const icon = L.divIcon({
+                    className: 'player-marker',
+                    html: '<div class="player-marker-inner"></div>',
+                    iconSize: [12, 12],
+                    iconAnchor: [6, 6],
+                });
+                const marker = L.marker(latLng, { icon })
+                    .bindTooltip(p.uuid.substring(0, 8), { permanent: false, direction: 'top' })
+                    .addTo(map);
+                playerMarkers[p.uuid] = marker;
+            }
+        });
+    } catch (e) {
+        console.error('Failed to update players:', e);
+    }
+}
+
+function escapeHtml(str) {
+    const div = document.createElement('div');
+    div.textContent = str;
+    return div.innerHTML;
+}
+
+initMap();
+loadWorlds();
+updatePlayers();
+setInterval(updatePlayers, 5000);
+</script>
+</body>
+</html>

@@ -1,0 +1,83 @@
+pub mod api;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use axum::extract::{Path, State};
+use axum::http::{header, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use tower_http::cors::CorsLayer;
+use tracing::info;
+
+use self::api::{get_players, get_worlds, AppState, PlayerCache};
+use crate::world::DimensionInfo;
+
+const INDEX_HTML: &str = include_str!("static/index.html");
+
+pub fn create_router(
+    world_path: PathBuf,
+    tile_cache_dir: PathBuf,
+    dimensions: Vec<DimensionInfo>,
+) -> Router {
+    let state = AppState {
+        world_path,
+        tile_cache_dir,
+        dimensions,
+        player_cache: Arc::new(Mutex::new(PlayerCache {
+            players: Vec::new(),
+            last_update: Instant::now() - std::time::Duration::from_secs(60),
+        })),
+    };
+
+    Router::new()
+        .route("/", get(index))
+        .route("/tiles/{dim}/{x}/{z}", get(serve_tile))
+        .route("/api/players", get(get_players))
+        .route("/api/worlds", get(get_worlds))
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}
+
+async fn index() -> Html<&'static str> {
+    Html(INDEX_HTML)
+}
+
+async fn serve_tile(
+    State(state): State<AppState>,
+    Path((dim, x, z)): Path<(String, i32, i32)>,
+) -> Response {
+    // URL: /tiles/{dim}/{x}/{z}.png → file: tile_cache/{dim}/r.{x}.{z}.png
+    let tile_path = state
+        .tile_cache_dir
+        .join(&dim)
+        .join(format!("r.{x}.{z}.png"));
+
+    match tokio::fs::read(&tile_path).await {
+        Ok(data) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "image/png"),
+                (header::CACHE_CONTROL, "public, max-age=30"),
+            ],
+            data,
+        )
+            .into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+pub async fn start_server(
+    world_path: PathBuf,
+    tile_cache_dir: PathBuf,
+    dimensions: Vec<DimensionInfo>,
+    bind_addr: &str,
+) -> std::io::Result<()> {
+    let app = create_router(world_path, tile_cache_dir, dimensions);
+    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    info!("web server listening on http://{bind_addr}");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
