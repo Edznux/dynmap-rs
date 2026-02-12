@@ -115,23 +115,19 @@ function setDimension(dim) {
     currentDim = dim;
     if (tileLayer) map.removeLayer(tileLayer);
 
-    tileLayer = L.tileLayer('/tiles/' + dim + '/r.{x}.{y}.png', {
+    tileLayer = L.tileLayer('/tiles/' + dim + '/{z}/{x}/{y}', {
         tileSize: TILE_SIZE,
         minZoom: -6,
         maxZoom: 2,
-        minNativeZoom: 0,
+        minNativeZoom: -6,
         maxNativeZoom: 0,
         noWrap: true,
         errorTileUrl: '',
     });
 
-    // Custom getTileUrl to handle Minecraft region coordinates
+    // Custom getTileUrl: at each native zoom level, tile coords map directly to region coords
     tileLayer.getTileUrl = function(coords) {
-        // At native zoom 0, tile coords map directly to region coords
-        const scale = Math.pow(2, coords.z);
-        const rx = Math.floor(coords.x / scale);
-        const rz = Math.floor(coords.y / scale);
-        return `/tiles/${dim}/${rx}/${rz}`;
+        return `/tiles/${dim}/${coords.z}/${coords.x}/${coords.y}`;
     };
 
     tileLayer.addTo(map);

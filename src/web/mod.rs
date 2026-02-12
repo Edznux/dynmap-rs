@@ -34,7 +34,7 @@ pub fn create_router(
 
     Router::new()
         .route("/", get(index))
-        .route("/tiles/{dim}/{x}/{z}", get(serve_tile))
+        .route("/tiles/{dim}/{zoom}/{x}/{z}", get(serve_tile))
         .route("/api/players", get(get_players))
         .route("/api/worlds", get(get_worlds))
         .layer(CorsLayer::permissive())
@@ -47,13 +47,20 @@ async fn index() -> Html<&'static str> {
 
 async fn serve_tile(
     State(state): State<AppState>,
-    Path((dim, x, z)): Path<(String, i32, i32)>,
+    Path((dim, zoom, x, z)): Path<(String, i32, i32, i32)>,
 ) -> Response {
-    // URL: /tiles/{dim}/{x}/{z}.png → file: tile_cache/{dim}/r.{x}.{z}.png
-    let tile_path = state
-        .tile_cache_dir
-        .join(&dim)
-        .join(format!("r.{x}.{z}.png"));
+    let tile_path = if zoom == 0 {
+        state
+            .tile_cache_dir
+            .join(&dim)
+            .join(format!("r.{x}.{z}.png"))
+    } else {
+        state
+            .tile_cache_dir
+            .join(&dim)
+            .join(format!("z{zoom}"))
+            .join(format!("r.{x}.{z}.png"))
+    };
 
     match tokio::fs::read(&tile_path).await {
         Ok(data) => (

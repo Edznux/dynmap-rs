@@ -2,6 +2,7 @@ pub mod colors;
 pub mod pool;
 pub mod textures;
 pub mod tile;
+pub mod zoom;
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -55,6 +56,9 @@ impl RenderCoordinator {
             info!("{} regions need rendering in {}", to_render.len(), dim.name);
             let count = render_dimension(io, &self.colors, &to_render, &dim_dir);
             total += count;
+
+            info!("generating zoom pyramid for {}", dim.name);
+            zoom::generate_zoom_levels(&dim_dir, -6);
         }
 
         let elapsed = start.elapsed();
