@@ -35,6 +35,14 @@ struct Args {
     /// Skip initial render, only serve existing tiles
     #[arg(long)]
     serve_only: bool,
+
+    /// SFTP destination for uploading tiles (e.g., user@host:/var/www/map)
+    #[arg(long)]
+    upload: Option<String>,
+
+    /// Number of concurrent SFTP upload workers
+    #[arg(long, default_value = "10")]
+    upload_workers: usize,
 }
 
 #[tokio::main]
@@ -76,6 +84,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         info!("starting render pass...");
         let rendered = coordinator.render_all(&io, &world);
         info!("render complete: {rendered} tiles");
+    }
+
+    // Upload to remote host
+    if let Some(ref dest) = args.upload {
+        info!("generating static site...");
+        dynmaprs::upload::generate_static_site(&args.cache_dir, &world.dimensions)?;
+
+        info!("uploading to {dest}...");
+        let cache_dir = args.cache_dir.clone();
+        let dest = dest.clone();
+        let workers = args.upload_workers;
+        tokio::task::spawn_blocking(move || {
+            dynmaprs::upload::upload(&cache_dir, &dest, Some(workers))
+        })
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })??;
     }
 
     // Web server
