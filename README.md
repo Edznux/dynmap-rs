@@ -61,3 +61,30 @@ cargo build --release
 ```
 
 The binary statically links OpenSSL (via `vendored-openssl`) so it has no runtime dependencies.
+
+## Fuzzing
+
+Install `cargo-fuzz` once:
+
+```sh
+cargo install cargo-fuzz
+```
+
+Run a quick smoke pass (30s each target):
+
+```sh
+cargo fuzz run fuzz_nbt_root -- -max_total_time=30
+cargo fuzz run fuzz_nbt_chunk_selective -- -max_total_time=30
+cargo fuzz run fuzz_region_chunk_pipeline -- -max_total_time=30
+```
+
+Run a longer campaign:
+
+```sh
+cargo fuzz run fuzz_region_chunk_pipeline -- -max_total_time=600
+```
+
+Useful outputs:
+
+- Crashes/reproducers are written to `fuzz/artifacts/<target>/`.
+- Seed corpus lives in `fuzz/corpus/<target>/`.
