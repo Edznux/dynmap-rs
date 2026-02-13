@@ -4,6 +4,10 @@ use std::io;
 
 use self::types::*;
 
+/// Hard upper bound for list/array element counts while parsing untrusted data.
+/// Large enough for practical data, but prevents attacker-controlled OOM allocations.
+const MAX_COLLECTION_ITEMS: usize = 1_000_000;
+
 /// A palette entry from a chunk section's block_states, borrowing from NBT data.
 #[derive(Debug)]
 pub struct PaletteEntry<'a> {
@@ -126,10 +130,12 @@ impl<'a> NbtReader<'a> {
     fn read_string(&mut self) -> io::Result<&'a str> {
         let len = self.read_u16()? as usize;
         self.ensure(len)?;
-        let s = std::str::from_utf8(&self.data[self.pos..self.pos + len]).map_err(|e| {
+        let start = self.pos;
+        let end = start + len;
+        let s = std::str::from_utf8(&self.data[start..end]).map_err(|e| {
             io::Error::new(io::ErrorKind::InvalidData, format!("invalid UTF-8: {e}"))
         })?;
-        self.pos += len;
+        self.advance(len)?;
         Ok(s)
     }
 
@@ -142,18 +148,20 @@ impl<'a> NbtReader<'a> {
             TAG_FLOAT => Ok(Tag::Float(self.read_f32()?)),
             TAG_DOUBLE => Ok(Tag::Double(self.read_f64()?)),
             TAG_BYTE_ARRAY => {
-                let len = self.read_i32()? as usize;
+                let len = self.read_len_i32("TAG_BYTE_ARRAY length")?;
                 self.ensure(len)?;
                 let arr = &self.data[self.pos..self.pos + len];
-                self.pos += len;
+                self.advance(len)?;
                 Ok(Tag::ByteArray(arr))
             }
             TAG_STRING => Ok(Tag::String(self.read_string()?)),
             TAG_LIST => self.read_list(),
             TAG_COMPOUND => self.read_compound(),
             TAG_INT_ARRAY => {
-                let len = self.read_i32()? as usize;
-                self.ensure(len * 4)?;
+                let len = self.read_len_i32("TAG_INT_ARRAY length")?;
+                self.validate_collection_len(len, "TAG_INT_ARRAY length")?;
+                let byte_len = self.checked_mul_len(len, 4, "TAG_INT_ARRAY byte length")?;
+                self.ensure(byte_len)?;
                 let mut arr = Vec::with_capacity(len);
                 for _ in 0..len {
                     arr.push(self.read_i32()?);
@@ -161,8 +169,10 @@ impl<'a> NbtReader<'a> {
                 Ok(Tag::IntArray(arr))
             }
             TAG_LONG_ARRAY => {
-                let len = self.read_i32()? as usize;
-                self.ensure(len * 8)?;
+                let len = self.read_len_i32("TAG_LONG_ARRAY length")?;
+                self.validate_collection_len(len, "TAG_LONG_ARRAY length")?;
+                let byte_len = self.checked_mul_len(len, 8, "TAG_LONG_ARRAY byte length")?;
+                self.ensure(byte_len)?;
                 let mut arr = Vec::with_capacity(len);
                 for _ in 0..len {
                     arr.push(self.read_i64()?);
@@ -183,6 +193,7 @@ impl<'a> NbtReader<'a> {
             return Ok(Tag::List(Vec::new()));
         }
         let len = len as usize;
+        self.validate_collection_len(len, "TAG_LIST length")?;
         let mut items = Vec::with_capacity(len);
         for _ in 0..len {
             items.push(self.read_tag(elem_type)?);
@@ -207,17 +218,17 @@ impl<'a> NbtReader<'a> {
     /// Skip a tag value without materializing it.
     pub fn skip_tag(&mut self, tag_type: u8) -> io::Result<()> {
         match tag_type {
-            TAG_BYTE => self.pos += 1,
-            TAG_SHORT => self.pos += 2,
-            TAG_INT | TAG_FLOAT => self.pos += 4,
-            TAG_LONG | TAG_DOUBLE => self.pos += 8,
+            TAG_BYTE => self.advance(1)?,
+            TAG_SHORT => self.advance(2)?,
+            TAG_INT | TAG_FLOAT => self.advance(4)?,
+            TAG_LONG | TAG_DOUBLE => self.advance(8)?,
             TAG_BYTE_ARRAY => {
-                let len = self.read_i32()? as usize;
-                self.pos += len;
+                let len = self.read_len_i32("TAG_BYTE_ARRAY length")?;
+                self.advance(len)?;
             }
             TAG_STRING => {
                 let len = self.read_u16()? as usize;
-                self.pos += len;
+                self.advance(len)?;
             }
             TAG_LIST => {
                 let elem_type = self.read_u8()?;
@@ -236,17 +247,19 @@ impl<'a> NbtReader<'a> {
                     }
                     // skip name
                     let name_len = self.read_u16()? as usize;
-                    self.pos += name_len;
+                    self.advance(name_len)?;
                     self.skip_tag(t)?;
                 }
             }
             TAG_INT_ARRAY => {
-                let len = self.read_i32()? as usize;
-                self.pos += len * 4;
+                let len = self.read_len_i32("TAG_INT_ARRAY length")?;
+                let byte_len = self.checked_mul_len(len, 4, "TAG_INT_ARRAY byte length")?;
+                self.advance(byte_len)?;
             }
             TAG_LONG_ARRAY => {
-                let len = self.read_i32()? as usize;
-                self.pos += len * 8;
+                let len = self.read_len_i32("TAG_LONG_ARRAY length")?;
+                let byte_len = self.checked_mul_len(len, 8, "TAG_LONG_ARRAY byte length")?;
+                self.advance(byte_len)?;
             }
             _ => {
                 return Err(io::Error::new(
@@ -271,7 +284,7 @@ impl<'a> NbtReader<'a> {
         }
         // Skip root name
         let name_len = self.read_u16()? as usize;
-        self.pos += name_len;
+        self.advance(name_len)?;
 
         let mut x_pos = 0i32;
         let mut z_pos = 0i32;
@@ -319,6 +332,7 @@ impl<'a> NbtReader<'a> {
             return Ok(Vec::new());
         }
         let len = len as usize;
+        self.validate_collection_len(len, "sections length")?;
         let mut sections = Vec::with_capacity(len);
         for _ in 0..len {
             sections.push(self.read_one_section_selective()?);
@@ -387,6 +401,7 @@ impl<'a> NbtReader<'a> {
             return Ok(Vec::new());
         }
         let len = len as usize;
+        self.validate_collection_len(len, "palette length")?;
         let mut entries = Vec::with_capacity(len);
         for _ in 0..len {
             let mut name: &str = "minecraft:air";
@@ -425,11 +440,11 @@ impl<'a> NbtReader<'a> {
 
     /// Read a TAG_LONG_ARRAY but return the raw bytes instead of parsing individual i64s.
     fn read_long_array_raw(&mut self) -> io::Result<&'a [u8]> {
-        let len = self.read_i32()? as usize;
-        let byte_len = len * 8;
+        let len = self.read_len_i32("TAG_LONG_ARRAY length")?;
+        let byte_len = self.checked_mul_len(len, 8, "TAG_LONG_ARRAY byte length")?;
         self.ensure(byte_len)?;
         let slice = &self.data[self.pos..self.pos + byte_len];
-        self.pos += byte_len;
+        self.advance(byte_len)?;
         Ok(slice)
     }
 
@@ -452,7 +467,13 @@ impl<'a> NbtReader<'a> {
     }
 
     fn ensure(&self, n: usize) -> io::Result<()> {
-        if self.pos + n > self.data.len() {
+        let end = self.pos.checked_add(n).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("position overflow while advancing by {n} from {}", self.pos),
+            )
+        })?;
+        if end > self.data.len() {
             Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 format!(
@@ -465,9 +486,71 @@ impl<'a> NbtReader<'a> {
             Ok(())
         }
     }
+
+    fn advance(&mut self, n: usize) -> io::Result<()> {
+        self.ensure(n)?;
+        self.pos += n;
+        Ok(())
+    }
+
+    fn read_len_i32(&mut self, context: &str) -> io::Result<usize> {
+        let len = self.read_i32()?;
+        if len < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{context} is negative: {len}"),
+            ));
+        }
+        Ok(len as usize)
+    }
+
+    fn checked_mul_len(&self, len: usize, elem_size: usize, context: &str) -> io::Result<usize> {
+        len.checked_mul(elem_size).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{context} overflow for len={len}, elem_size={elem_size}"),
+            )
+        })
+    }
+
+    fn validate_collection_len(&self, len: usize, context: &str) -> io::Result<()> {
+        if len > MAX_COLLECTION_ITEMS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{context} too large: {len} (max {})",
+                    MAX_COLLECTION_ITEMS
+                ),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Convenience: parse a root compound from a byte slice.
 pub fn parse_nbt(data: &[u8]) -> io::Result<(&str, Tag<'_>)> {
     NbtReader::new(data).parse_root()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NbtReader;
+
+    #[test]
+    fn parse_root_rejects_negative_int_array_length_without_panicking() {
+        // Reproducer from fuzz_nbt_root:
+        // root compound, unnamed INT_ARRAY with negative length.
+        let data = [10, 0, 0, 11, 0, 0, 128, 255, 0, 154, 172];
+        let result = NbtReader::new(&data).parse_root();
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn parse_root_rejects_oversized_list_length_without_oom() {
+        // Reproducer from fuzz_nbt_root OOM:
+        // root compound, unnamed LIST with huge declared length.
+        let data = [10, 0, 0, 9, 0, 3, 0, 0, 1, 0, 10, 0, 4, 0];
+        let result = NbtReader::new(&data).parse_root();
+        assert!(result.is_err());
+    }
 }

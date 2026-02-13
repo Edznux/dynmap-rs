@@ -23,6 +23,73 @@ pub struct Region {
 }
 
 impl Region {
+    fn checked_add(base: usize, add: usize, context: &str) -> io::Result<usize> {
+        base.checked_add(add).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("overflow while computing {context}"),
+            )
+        })
+    }
+
+    fn checked_mul(base: usize, mul: usize, context: &str) -> io::Result<usize> {
+        base.checked_mul(mul).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("overflow while computing {context}"),
+            )
+        })
+    }
+
+    fn chunk_compressed_view(
+        &self,
+        loc: &ChunkLocation,
+    ) -> io::Result<(u8, &[u8])> {
+        let byte_offset = Self::checked_mul(loc.offset as usize, 4096, "chunk byte offset")?;
+        let min_header_end = Self::checked_add(byte_offset, 5, "chunk header end")?;
+        if min_header_end > self.data.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chunk offset out of bounds",
+            ));
+        }
+
+        let chunk_len = u32::from_be_bytes([
+            self.data[byte_offset],
+            self.data[byte_offset + 1],
+            self.data[byte_offset + 2],
+            self.data[byte_offset + 3],
+        ]) as usize;
+        if chunk_len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid chunk length 0",
+            ));
+        }
+
+        let chunk_end = Self::checked_add(byte_offset, 4, "chunk end base")?;
+        let chunk_end = Self::checked_add(chunk_end, chunk_len, "chunk end")?;
+        if chunk_end > self.data.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chunk length out of bounds",
+            ));
+        }
+
+        let sector_span = Self::checked_mul(loc.sector_count as usize, 4096, "chunk sector span")?;
+        let sector_end = Self::checked_add(byte_offset, sector_span, "chunk sector end")?;
+        if chunk_end > sector_end {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chunk length exceeds allocated sectors",
+            ));
+        }
+
+        let compression_type = self.data[byte_offset + 4];
+        let compressed = &self.data[byte_offset + 5..chunk_end];
+        Ok((compression_type, compressed))
+    }
+
     /// Parse a region file from bytes.
     pub fn from_bytes(region_x: i32, region_z: i32, data: Vec<u8>) -> io::Result<Self> {
         if data.len() < 8192 {
@@ -119,23 +186,7 @@ impl Region {
             return Ok(None);
         }
 
-        let byte_offset = loc.offset as usize * 4096;
-        if byte_offset + 5 > self.data.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "chunk offset out of bounds",
-            ));
-        }
-
-        let chunk_len = u32::from_be_bytes([
-            self.data[byte_offset],
-            self.data[byte_offset + 1],
-            self.data[byte_offset + 2],
-            self.data[byte_offset + 3],
-        ]) as usize;
-
-        let compression_type = self.data[byte_offset + 4];
-        let compressed = &self.data[byte_offset + 5..byte_offset + 4 + chunk_len];
+        let (compression_type, compressed) = self.chunk_compressed_view(loc)?;
 
         let mut decompressed = Vec::with_capacity(compressed.len() * 4);
         match compression_type {
@@ -171,23 +222,7 @@ impl Region {
             return Ok(false);
         }
 
-        let byte_offset = loc.offset as usize * 4096;
-        if byte_offset + 5 > self.data.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "chunk offset out of bounds",
-            ));
-        }
-
-        let chunk_len = u32::from_be_bytes([
-            self.data[byte_offset],
-            self.data[byte_offset + 1],
-            self.data[byte_offset + 2],
-            self.data[byte_offset + 3],
-        ]) as usize;
-
-        let compression_type = self.data[byte_offset + 4];
-        let compressed = &self.data[byte_offset + 5..byte_offset + 4 + chunk_len];
+        let (compression_type, compressed) = self.chunk_compressed_view(loc)?;
 
         buf.clear();
         match compression_type {
@@ -209,5 +244,33 @@ impl Region {
     pub fn chunk_timestamp(&self, local_x: usize, local_z: usize) -> u32 {
         debug_assert!(local_x < 32 && local_z < 32);
         self.locations[local_z * 32 + local_x].timestamp
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Region;
+    use crate::io::production::ProductionIo;
+
+    #[test]
+    fn chunk_len_zero_returns_error_instead_of_panicking() {
+        let mut data = vec![0u8; 8197];
+        // First chunk location: offset=2 sectors (byte 8192), sector_count=1.
+        data[0] = 0;
+        data[1] = 0;
+        data[2] = 2;
+        data[3] = 1;
+        // chunk_len=0 (bytes 8192..8195), compression byte exists at 8196.
+        data[8196] = 3;
+
+        let region = Region::from_bytes(0, 0, data).expect("valid region header");
+        let io = ProductionIo;
+
+        let get_res = region.get_chunk_data(&io, 0, 0);
+        assert!(get_res.is_err());
+
+        let mut out = Vec::new();
+        let dec_res = region.decompress_chunk_into(&io, 0, 0, &mut out);
+        assert!(dec_res.is_err());
     }
 }
