@@ -1,7 +1,7 @@
 pub mod api;
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use axum::extract::{Path, State};
@@ -9,6 +9,7 @@ use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use tokio::sync::Mutex;
 use tower_http::cors::CorsLayer;
 use tracing::info;
 
@@ -16,6 +17,20 @@ use self::api::{get_players, get_worlds, AppState, PlayerCache};
 use crate::world::DimensionInfo;
 
 const INDEX_HTML: &str = include_str!("static/index.html");
+
+pub fn render_index_html(worlds_endpoint: &str, players_endpoint: Option<&str>) -> String {
+    INDEX_HTML
+        .replace("__WORLDS_ENDPOINT__", worlds_endpoint)
+        .replace("__PLAYERS_ENDPOINT__", players_endpoint.unwrap_or(""))
+        .replace(
+            "__PLAYERS_ENABLED__",
+            if players_endpoint.is_some() {
+                "true"
+            } else {
+                "false"
+            },
+        )
+}
 
 pub fn create_router(
     world_path: PathBuf,
@@ -41,8 +56,8 @@ pub fn create_router(
         .with_state(state)
 }
 
-async fn index() -> Html<&'static str> {
-    Html(INDEX_HTML)
+async fn index() -> Html<String> {
+    Html(render_index_html("/api/worlds", Some("/api/players")))
 }
 
 async fn serve_tile(

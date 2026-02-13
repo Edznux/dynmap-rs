@@ -1,10 +1,12 @@
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::response::Json;
 use serde::Serialize;
+use tokio::sync::Mutex;
+use tracing::warn;
 
 use crate::io::production::ProductionIo;
 use crate::world::player::{load_players, PlayerInfo};
@@ -29,16 +31,36 @@ pub struct WorldsResponse {
 }
 
 pub async fn get_players(State(state): State<AppState>) -> Json<Vec<PlayerInfo>> {
-    let mut cache = state.player_cache.lock().unwrap();
+    let should_refresh = {
+        let cache = state.player_cache.lock().await;
+        cache.last_update.elapsed() > Duration::from_secs(5)
+    };
 
-    // Refresh every 5 seconds
-    if cache.last_update.elapsed() > Duration::from_secs(5) {
-        let io = ProductionIo;
-        cache.players = load_players(&io, &state.world_path);
-        cache.last_update = Instant::now();
+    // Refresh every 5 seconds. Never hold the cache lock around blocking I/O.
+    if should_refresh {
+        let world_path = state.world_path.clone();
+        match tokio::task::spawn_blocking(move || {
+            let io = ProductionIo;
+            load_players(&io, &world_path)
+        })
+        .await
+        {
+            Ok(players) => {
+                let mut cache = state.player_cache.lock().await;
+                if cache.last_update.elapsed() > Duration::from_secs(5) {
+                    cache.players = players;
+                    cache.last_update = Instant::now();
+                }
+            }
+            Err(e) => warn!("failed to refresh player cache: {e}"),
+        }
     }
 
-    Json(cache.players.clone())
+    let players = {
+        let cache = state.player_cache.lock().await;
+        cache.players.clone()
+    };
+    Json(players)
 }
 
 pub async fn get_worlds(State(state): State<AppState>) -> Json<WorldsResponse> {

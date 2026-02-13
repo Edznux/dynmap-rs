@@ -109,7 +109,7 @@ impl<'a> FlatRenderer<'a> {
                         // Blend water overlay
                         let wc = BlockColors::water_color();
                         let wa = wc[3] as u16;
-                        let ia = (255 - wa) as u16;
+                        let ia = 255 - wa;
                         buf[pixel_idx] = ((buf[pixel_idx] as u16 * ia + wc[0] as u16 * wa) / 255) as u8;
                         buf[pixel_idx + 1] = ((buf[pixel_idx + 1] as u16 * ia + wc[1] as u16 * wa) / 255) as u8;
                         buf[pixel_idx + 2] = ((buf[pixel_idx + 2] as u16 * ia + wc[2] as u16 * wa) / 255) as u8;
@@ -128,11 +128,11 @@ impl<'a> FlatRenderer<'a> {
 
         // Make a copy of the brightness values
         let mut brightness: Vec<u8> = vec![0; w * h];
-        for i in 0..w * h {
+        for (i, slot) in brightness.iter_mut().enumerate().take(w * h) {
             let idx = i * 4;
             if buf[idx + 3] > 0 {
                 // Luminance approximation
-                brightness[i] = ((buf[idx] as u32 * 77
+                *slot = ((buf[idx] as u32 * 77
                     + buf[idx + 1] as u32 * 150
                     + buf[idx + 2] as u32 * 29) / 256) as u8;
             }

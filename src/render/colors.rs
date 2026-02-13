@@ -42,7 +42,7 @@ impl BlockColors {
     }
 
     fn suffix_heuristic(name: &str) -> Option<[u8; 4]> {
-        let block = name.split(':').last().unwrap_or(name);
+        let block = name.split(':').next_back().unwrap_or(name);
 
         if block.ends_with("_ore") || block.ends_with("_ore_block") {
             return Some([136, 136, 136, 255]);
@@ -675,6 +675,12 @@ impl BlockColors {
         for (name, color) in entries {
             map.insert(name.to_string(), *color);
         }
+    }
+}
+
+impl Default for BlockColors {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

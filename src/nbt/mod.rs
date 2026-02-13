@@ -299,13 +299,21 @@ impl<'a> NbtReader<'a> {
             }
             let name = self.read_string()?;
             match name {
-                "xPos" => x_pos = self.read_i32()?,
-                "zPos" => z_pos = self.read_i32()?,
+                "xPos" if t == TAG_INT => x_pos = self.read_i32()?,
+                "zPos" if t == TAG_INT => z_pos = self.read_i32()?,
                 "sections" => {
-                    sections = self.read_sections_selective()?;
+                    if t == TAG_LIST {
+                        sections = self.read_sections_selective()?;
+                    } else {
+                        self.skip_tag(t)?;
+                    }
                 }
                 "Heightmaps" => {
-                    heightmap_raw = self.read_heightmaps_selective()?;
+                    if t == TAG_COMPOUND {
+                        heightmap_raw = self.read_heightmaps_selective()?;
+                    } else {
+                        self.skip_tag(t)?;
+                    }
                 }
                 _ => self.skip_tag(t)?,
             }
@@ -354,24 +362,28 @@ impl<'a> NbtReader<'a> {
             }
             let name = self.read_string()?;
             match name {
-                "Y" => y = self.read_i8()?,
+                "Y" if t == TAG_BYTE => y = self.read_i8()?,
                 "block_states" => {
-                    // Parse block_states compound selectively
-                    loop {
-                        let bt = self.read_u8()?;
-                        if bt == TAG_END {
-                            break;
-                        }
-                        let bname = self.read_string()?;
-                        match bname {
-                            "palette" => {
-                                palette = Some(self.read_palette_selective()?);
+                    if t == TAG_COMPOUND {
+                        // Parse block_states compound selectively
+                        loop {
+                            let bt = self.read_u8()?;
+                            if bt == TAG_END {
+                                break;
                             }
-                            "data" => {
-                                block_data_raw = self.read_long_array_raw()?;
+                            let bname = self.read_string()?;
+                            match bname {
+                                "palette" if bt == TAG_LIST => {
+                                    palette = Some(self.read_palette_selective()?);
+                                }
+                                "data" if bt == TAG_LONG_ARRAY => {
+                                    block_data_raw = self.read_long_array_raw()?;
+                                }
+                                _ => self.skip_tag(bt)?,
                             }
-                            _ => self.skip_tag(bt)?,
                         }
+                    } else {
+                        self.skip_tag(t)?;
                     }
                 }
                 _ => self.skip_tag(t)?,
@@ -413,21 +425,25 @@ impl<'a> NbtReader<'a> {
                 }
                 let field = self.read_string()?;
                 match field {
-                    "Name" => name = self.read_string()?,
+                    "Name" if t == TAG_STRING => name = self.read_string()?,
                     "Properties" => {
-                        // Read compound of string→string
-                        loop {
-                            let pt = self.read_u8()?;
-                            if pt == TAG_END {
-                                break;
+                        if t == TAG_COMPOUND {
+                            // Read compound of string→string
+                            loop {
+                                let pt = self.read_u8()?;
+                                if pt == TAG_END {
+                                    break;
+                                }
+                                let pkey = self.read_string()?;
+                                if pt == TAG_STRING {
+                                    let pval = self.read_string()?;
+                                    properties.push((pkey, pval));
+                                } else {
+                                    self.skip_tag(pt)?;
+                                }
                             }
-                            let pkey = self.read_string()?;
-                            if pt == TAG_STRING {
-                                let pval = self.read_string()?;
-                                properties.push((pkey, pval));
-                            } else {
-                                self.skip_tag(pt)?;
-                            }
+                        } else {
+                            self.skip_tag(t)?;
                         }
                     }
                     _ => self.skip_tag(t)?,
@@ -534,7 +550,7 @@ pub fn parse_nbt(data: &[u8]) -> io::Result<(&str, Tag<'_>)> {
 
 #[cfg(test)]
 mod tests {
-    use super::NbtReader;
+    use super::{NbtReader, TAG_COMPOUND, TAG_END, TAG_STRING};
 
     #[test]
     fn parse_root_rejects_negative_int_array_length_without_panicking() {
@@ -552,5 +568,70 @@ mod tests {
         let data = [10, 0, 0, 9, 0, 3, 0, 0, 1, 0, 10, 0, 4, 0];
         let result = NbtReader::new(&data).parse_root();
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn parse_chunk_selective_skips_wrong_type_for_xpos() {
+        // Root compound:
+        // xPos as TAG_STRING (wrong type), then end.
+        let data = [
+            TAG_COMPOUND,
+            0,
+            0, // root name ""
+            TAG_STRING,
+            0,
+            4,
+            b'x',
+            b'P',
+            b'o',
+            b's', // field name
+            0,
+            3,
+            b'b',
+            b'a',
+            b'd', // string payload
+            TAG_END,
+        ];
+
+        let chunk = NbtReader::new(&data)
+            .parse_chunk_selective()
+            .expect("selective parser should skip mismatched type");
+        assert_eq!(chunk.x_pos, 0);
+        assert_eq!(chunk.z_pos, 0);
+        assert!(chunk.sections.is_empty());
+    }
+
+    #[test]
+    fn parse_chunk_selective_skips_wrong_type_for_sections() {
+        // Root compound:
+        // sections as TAG_STRING (wrong type), then end.
+        let data = [
+            TAG_COMPOUND,
+            0,
+            0, // root name ""
+            TAG_STRING,
+            0,
+            8,
+            b's',
+            b'e',
+            b'c',
+            b't',
+            b'i',
+            b'o',
+            b'n',
+            b's', // field name
+            0,
+            3,
+            b'b',
+            b'a',
+            b'd', // string payload
+            TAG_END,
+        ];
+
+        let chunk = NbtReader::new(&data)
+            .parse_chunk_selective()
+            .expect("selective parser should skip mismatched sections type");
+        assert!(chunk.sections.is_empty());
+        assert!(chunk.heightmap_raw.is_empty());
     }
 }

@@ -9,6 +9,7 @@ use std::time::SystemTime;
 use ssh2::{Session, Sftp};
 use tracing::info;
 
+use crate::web::render_index_html;
 use crate::world::DimensionInfo;
 
 const DEFAULT_WORKERS: usize = 10;
@@ -35,191 +36,60 @@ pub fn parse_destination(s: &str) -> Result<Destination, String> {
         (user, s)
     };
 
-    // rest is "host:/path" or "host:port:/path"
-    let colon_pos = rest
-        .find(':')
-        .ok_or_else(|| "destination must contain ':' before remote path".to_string())?;
+    // rest is one of:
+    // host:/path
+    // host:port:/path
+    // [ipv6]:/path
+    // [ipv6]:port:/path
+    let (host, after_host_colon) = if let Some(bracketed) = rest.strip_prefix('[') {
+        let end = bracketed
+            .find(']')
+            .ok_or_else(|| "invalid bracketed host".to_string())?;
+        let host = &bracketed[..end];
+        let tail = &bracketed[end + 1..];
+        let tail = tail
+            .strip_prefix(':')
+            .ok_or_else(|| "destination must contain ':' before remote path".to_string())?;
+        (host, tail)
+    } else {
+        let colon_pos = rest
+            .find(':')
+            .ok_or_else(|| "destination must contain ':' before remote path".to_string())?;
+        (&rest[..colon_pos], &rest[colon_pos + 1..])
+    };
 
-    let host_part = &rest[..colon_pos];
-    let after_first_colon = &rest[colon_pos + 1..];
+    if host.is_empty() {
+        return Err("host is empty".to_string());
+    }
+    if after_host_colon.is_empty() {
+        return Err("remote path is empty".to_string());
+    }
 
-    // Check if there's a second colon (port:path)
-    if let Some(second_colon) = after_first_colon.find(':') {
-        let port_str = &after_first_colon[..second_colon];
+    let (port, remote_path) = if let Some(second_colon) = after_host_colon.find(':') {
+        let port_str = &after_host_colon[..second_colon];
         let port: u16 = port_str
             .parse()
             .map_err(|_| format!("invalid port: {port_str}"))?;
-        let remote_path = after_first_colon[second_colon + 1..].to_string();
-        if remote_path.is_empty() {
-            return Err("remote path is empty".to_string());
-        }
-        Ok(Destination {
-            user,
-            host: host_part.to_string(),
-            port,
-            remote_path,
-        })
+        (port, after_host_colon[second_colon + 1..].to_string())
     } else {
-        if after_first_colon.is_empty() {
-            return Err("remote path is empty".to_string());
-        }
-        Ok(Destination {
-            user,
-            host: host_part.to_string(),
-            port: 22,
-            remote_path: after_first_colon.to_string(),
-        })
+        (22, after_host_colon.to_string())
+    };
+
+    if remote_path.is_empty() {
+        return Err("remote path is empty".to_string());
     }
+
+    Ok(Destination {
+        user,
+        host: host.to_string(),
+        port,
+        remote_path,
+    })
 }
 
 // ---------------------------------------------------------------------------
 // Static site generation
 // ---------------------------------------------------------------------------
-
-const STATIC_INDEX_HTML: &str = r##"<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>dynmaprs</title>
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-<style>
-* { margin: 0; padding: 0; box-sizing: border-box; }
-body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #1a1a2e; }
-#map { width: 100vw; height: 100vh; background: #16213e; }
-
-.controls {
-    position: absolute; top: 12px; right: 12px; z-index: 1000;
-    display: flex; flex-direction: column; gap: 8px;
-}
-
-.control-panel {
-    background: rgba(22, 33, 62, 0.95); border: 1px solid rgba(255,255,255,0.1);
-    border-radius: 8px; padding: 12px; color: #e2e8f0; backdrop-filter: blur(8px);
-    min-width: 180px;
-}
-.control-panel h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: #94a3b8; margin-bottom: 8px; }
-
-select {
-    width: 100%; padding: 6px 8px; background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.15);
-    border-radius: 4px; color: #e2e8f0; font-size: 13px; cursor: pointer; outline: none;
-}
-select:hover { border-color: rgba(255,255,255,0.3); }
-select option { background: #1a1a2e; }
-
-.coord-display {
-    position: absolute; bottom: 12px; left: 12px; z-index: 1000;
-    background: rgba(22, 33, 62, 0.9); border: 1px solid rgba(255,255,255,0.1);
-    border-radius: 6px; padding: 8px 14px; color: #94a3b8; font-size: 12px;
-    font-family: 'SF Mono', 'Cascadia Code', monospace; backdrop-filter: blur(8px);
-}
-
-.leaflet-container { background: #16213e !important; }
-</style>
-</head>
-<body>
-<div id="map"></div>
-
-<div class="controls">
-    <div class="control-panel">
-        <h3>Dimension</h3>
-        <select id="dim-select"></select>
-    </div>
-</div>
-
-<div class="coord-display" id="coords">X: 0, Z: 0</div>
-
-<script>
-const TILE_SIZE = 512;
-let currentDim = 'overworld';
-let map, tileLayer;
-let dimensions = [];
-
-const MinecraftCRS = L.extend({}, L.CRS.Simple, {
-    transformation: new L.Transformation(1, 0, 1, 0)
-});
-
-function initMap() {
-    map = L.map('map', {
-        crs: MinecraftCRS,
-        center: [0, 0],
-        zoom: 0,
-        minZoom: -6,
-        maxZoom: 2,
-        zoomControl: true,
-        attributionControl: false,
-    });
-
-    setDimension(currentDim);
-
-    map.on('mousemove', (e) => {
-        const x = Math.floor(e.latlng.lng);
-        const z = Math.floor(e.latlng.lat);
-        document.getElementById('coords').textContent = `X: ${x}, Z: ${z}`;
-    });
-}
-
-function setDimension(dim) {
-    currentDim = dim;
-    if (tileLayer) map.removeLayer(tileLayer);
-
-    tileLayer = L.tileLayer(dim + '/r.{x}.{y}.png', {
-        tileSize: TILE_SIZE,
-        minZoom: -6,
-        maxZoom: 2,
-        minNativeZoom: -6,
-        maxNativeZoom: 0,
-        noWrap: true,
-        errorTileUrl: '',
-    });
-
-    tileLayer.getTileUrl = function(coords) {
-        if (coords.z === 0) {
-            return dim + '/r.' + coords.x + '.' + coords.y + '.png';
-        } else {
-            return dim + '/z' + coords.z + '/r.' + coords.x + '.' + coords.y + '.png';
-        }
-    };
-
-    tileLayer.addTo(map);
-}
-
-async function loadWorlds() {
-    try {
-        const res = await fetch('worlds.json');
-        const data = await res.json();
-        dimensions = data.dimensions;
-
-        const select = document.getElementById('dim-select');
-        select.innerHTML = '';
-        dimensions.forEach(d => {
-            const opt = document.createElement('option');
-            opt.value = d.name;
-            opt.textContent = d.name + ` (${d.region_count} regions)`;
-            select.appendChild(opt);
-        });
-
-        if (dimensions.length > 0 && !dimensions.find(d => d.name === currentDim)) {
-            currentDim = dimensions[0].name;
-        }
-        select.value = currentDim;
-        setDimension(currentDim);
-
-        select.addEventListener('change', () => {
-            setDimension(select.value);
-        });
-    } catch (e) {
-        console.error('Failed to load worlds:', e);
-    }
-}
-
-initMap();
-loadWorlds();
-</script>
-</body>
-</html>
-"##;
 
 /// Write `index.html` and `worlds.json` into `tile_cache_dir` for static hosting.
 pub fn generate_static_site(
@@ -232,7 +102,7 @@ pub fn generate_static_site(
     info!("wrote {}", worlds_path.display());
 
     let index_path = tile_cache_dir.join("index.html");
-    std::fs::write(&index_path, STATIC_INDEX_HTML)?;
+    std::fs::write(&index_path, render_index_html("worlds.json", None))?;
     info!("wrote {}", index_path.display());
 
     Ok(())
@@ -258,8 +128,7 @@ fn load_manifest(tile_cache_dir: &Path) -> Manifest {
 
 fn save_manifest(tile_cache_dir: &Path, manifest: &Manifest) -> io::Result<()> {
     let path = tile_cache_dir.join(MANIFEST_FILE);
-    let data =
-        serde_json::to_string(manifest).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    let data = serde_json::to_string(manifest).map_err(io::Error::other)?;
     std::fs::write(&path, data)
 }
 
@@ -268,7 +137,7 @@ fn file_mtime_secs(path: &Path) -> u64 {
         .and_then(|m| m.modified())
         .and_then(|t| {
             t.duration_since(SystemTime::UNIX_EPOCH)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))
+                .map_err(io::Error::other)
         })
         .map(|d| d.as_secs())
         .unwrap_or(0)
@@ -280,11 +149,10 @@ fn file_mtime_secs(path: &Path) -> u64 {
 
 fn connect_sftp(host: &str, port: u16, user: &str) -> io::Result<Sftp> {
     let tcp = TcpStream::connect((host, port))?;
-    let mut sess =
-        Session::new().map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    let mut sess = Session::new().map_err(io::Error::other)?;
     sess.set_tcp_stream(tcp);
     sess.handshake()
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        .map_err(io::Error::other)?;
 
     authenticate(&sess, user)?;
     if !sess.authenticated() {
@@ -295,7 +163,7 @@ fn connect_sftp(host: &str, port: u16, user: &str) -> io::Result<Sftp> {
     }
 
     sess.sftp()
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))
+        .map_err(io::Error::other)
 }
 
 const CONNECT_MAX_RETRIES: u32 = 3;
@@ -340,13 +208,12 @@ fn authenticate(sess: &Session, user: &str) -> io::Result<()> {
     ];
 
     for key_path in &key_paths {
-        if key_path.exists() {
-            if sess
+        if key_path.exists()
+            && sess
                 .userauth_pubkey_file(user, None, key_path, None)
                 .is_ok()
-            {
-                return Ok(());
-            }
+        {
+            return Ok(());
         }
     }
 
@@ -379,7 +246,7 @@ fn collect_files_inner(
         } else if path.is_file() {
             let rel = path
                 .strip_prefix(base)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+                .map_err(io::Error::other)?;
             let rel_str = rel.to_string_lossy().to_string();
 
             let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -520,13 +387,13 @@ pub fn upload(tile_cache_dir: &Path, destination: &str, workers: Option<usize>) 
             let data = std::fs::read(abs_path)?;
 
             let mut remote_file = sftp.create(Path::new(&remote_path)).map_err(|e| {
-                io::Error::new(io::ErrorKind::Other, format!("{remote_path}: {e}"))
+                io::Error::other(format!("{remote_path}: {e}"))
             })?;
             remote_file.write_all(&data)?;
 
             total_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
             let count = uploaded_count.fetch_add(1, Ordering::Relaxed) + 1;
-            if count % 200 == 0 || count == total {
+            if count.is_multiple_of(200) || count == total {
                 info!("uploaded {count}/{total} files...");
             }
         }
@@ -570,7 +437,7 @@ pub fn upload(tile_cache_dir: &Path, destination: &str, workers: Option<usize>) 
     for handle in handles {
         match handle
             .join()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "worker thread panicked"))
+            .map_err(|_| io::Error::other("worker thread panicked"))
         {
             Ok(Ok(())) => {}
             Ok(Err(e)) | Err(e) => errors.push(e),
@@ -583,7 +450,7 @@ pub fn upload(tile_cache_dir: &Path, destination: &str, workers: Option<usize>) 
         let msg = errors
             .into_iter()
             .next()
-            .unwrap_or_else(|| io::Error::new(io::ErrorKind::Other, "unknown upload failure"));
+            .unwrap_or_else(|| io::Error::other("unknown upload failure"));
         return Err(msg);
     }
 
@@ -601,4 +468,47 @@ pub fn upload(tile_cache_dir: &Path, destination: &str, workers: Option<usize>) 
     info!("upload complete: {count} files, {mb:.1} MB transferred");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_destination;
+
+    #[test]
+    fn parse_destination_legacy_formats() {
+        let d = parse_destination("alice@example.com:/var/www/map").expect("valid destination");
+        assert_eq!(d.user, "alice");
+        assert_eq!(d.host, "example.com");
+        assert_eq!(d.port, 22);
+        assert_eq!(d.remote_path, "/var/www/map");
+
+        let d =
+            parse_destination("example.com:2222:/var/www/map").expect("valid destination");
+        assert_eq!(d.host, "example.com");
+        assert_eq!(d.port, 2222);
+        assert_eq!(d.remote_path, "/var/www/map");
+    }
+
+    #[test]
+    fn parse_destination_bracketed_ipv6_formats() {
+        let d = parse_destination("alice@[2001:db8::1]:/srv/map").expect("valid destination");
+        assert_eq!(d.user, "alice");
+        assert_eq!(d.host, "2001:db8::1");
+        assert_eq!(d.port, 22);
+        assert_eq!(d.remote_path, "/srv/map");
+
+        let d =
+            parse_destination("[2001:db8::1]:2200:/srv/map").expect("valid destination");
+        assert_eq!(d.host, "2001:db8::1");
+        assert_eq!(d.port, 2200);
+        assert_eq!(d.remote_path, "/srv/map");
+    }
+
+    #[test]
+    fn parse_destination_rejects_invalid_input() {
+        assert!(parse_destination("alice@:/srv/map").is_err());
+        assert!(parse_destination("[2001:db8::1:/srv/map").is_err());
+        assert!(parse_destination("example.com:notaport:/srv/map").is_err());
+        assert!(parse_destination("example.com:").is_err());
+    }
 }

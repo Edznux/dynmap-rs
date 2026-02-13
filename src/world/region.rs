@@ -105,7 +105,7 @@ impl Region {
             timestamp: 0,
         }; 1024];
 
-        for i in 0..1024 {
+        for (i, loc) in locations.iter_mut().enumerate() {
             let off = i * 4;
             let offset =
                 ((data[off] as u32) << 16) | ((data[off + 1] as u32) << 8) | (data[off + 2] as u32);
@@ -119,7 +119,7 @@ impl Region {
                 data[ts_off + 3],
             ]);
 
-            locations[i] = ChunkLocation {
+            *loc = ChunkLocation {
                 offset,
                 sector_count,
                 timestamp,

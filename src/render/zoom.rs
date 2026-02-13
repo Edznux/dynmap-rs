@@ -50,7 +50,7 @@ pub fn generate_zoom_levels(output_dir: &Path, min_zoom: i32) {
                 return;
             }
             let c = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if c % 50 == 0 || c == total {
+            if c.is_multiple_of(50) || c == total {
                 info!("zoom {zoom}: composited {c}/{total} tiles");
             }
         });

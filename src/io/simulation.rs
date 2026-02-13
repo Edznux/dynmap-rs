@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -27,6 +27,12 @@ impl SimulationIo {
     }
 }
 
+impl Default for SimulationIo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl FileSystem for SimulationIo {
     fn read_file(&self, path: &Path) -> io::Result<Vec<u8>> {
         self.files
@@ -36,17 +42,16 @@ impl FileSystem for SimulationIo {
     }
 
     fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-        let mut entries = Vec::new();
+        let mut entries = BTreeSet::new();
         for key in self.files.keys() {
             if let Ok(rest) = key.strip_prefix(path) {
-                // Only immediate children (one component)
-                if rest.components().count() == 1 {
-                    entries.push(key.clone());
+                let mut components = rest.components();
+                if let Some(first) = components.next() {
+                    entries.insert(path.join(first.as_os_str()));
                 }
             }
         }
-        entries.sort();
-        Ok(entries)
+        Ok(entries.into_iter().collect())
     }
 
     fn metadata(&self, path: &Path) -> io::Result<FileMetadata> {
@@ -106,3 +111,30 @@ impl Decompress for SimulationIo {
 }
 
 impl Io for SimulationIo {}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::SimulationIo;
+    use crate::io::FileSystem;
+
+    #[test]
+    fn read_dir_returns_immediate_files_and_directories() {
+        let mut io = SimulationIo::new();
+        io.add_file(Path::new("/world/region/r.0.0.mca").to_path_buf(), vec![1]);
+        io.add_file(
+            Path::new("/world/dimensions/mod/dim/region/r.0.0.mca").to_path_buf(),
+            vec![1],
+        );
+
+        let root_entries = io.read_dir(Path::new("/world")).expect("read dir");
+        assert!(root_entries.contains(&Path::new("/world/region").to_path_buf()));
+        assert!(root_entries.contains(&Path::new("/world/dimensions").to_path_buf()));
+
+        let dims_entries = io
+            .read_dir(Path::new("/world/dimensions"))
+            .expect("read dimensions");
+        assert_eq!(dims_entries, vec![Path::new("/world/dimensions/mod").to_path_buf()]);
+    }
+}

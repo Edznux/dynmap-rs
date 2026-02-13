@@ -68,7 +68,7 @@ select option { background: #1a1a2e; }
         <h3>Dimension</h3>
         <select id="dim-select"></select>
     </div>
-    <div class="control-panel">
+    <div class="control-panel" id="players-panel">
         <h3>Players</h3>
         <div id="player-list" class="player-list">
             <span style="color:#64748b;font-size:11px">Loading...</span>
@@ -80,6 +80,9 @@ select option { background: #1a1a2e; }
 
 <script>
 const TILE_SIZE = 512;
+const WORLDS_ENDPOINT = '__WORLDS_ENDPOINT__';
+const PLAYERS_ENDPOINT = '__PLAYERS_ENDPOINT__';
+const PLAYERS_ENABLED = __PLAYERS_ENABLED__;
 let currentDim = 'overworld';
 let map, tileLayer;
 let playerMarkers = {};
@@ -135,7 +138,7 @@ function setDimension(dim) {
 
 async function loadWorlds() {
     try {
-        const res = await fetch('/api/worlds');
+        const res = await fetch(WORLDS_ENDPOINT);
         const data = await res.json();
         dimensions = data.dimensions;
 
@@ -164,7 +167,7 @@ async function loadWorlds() {
 
 async function updatePlayers() {
     try {
-        const res = await fetch('/api/players');
+        const res = await fetch(PLAYERS_ENDPOINT);
         const players = await res.json();
 
         const listEl = document.getElementById('player-list');
@@ -225,8 +228,13 @@ function escapeHtml(str) {
 
 initMap();
 loadWorlds();
-updatePlayers();
-setInterval(updatePlayers, 5000);
+if (PLAYERS_ENABLED) {
+    updatePlayers();
+    setInterval(updatePlayers, 5000);
+} else {
+    const panel = document.getElementById('players-panel');
+    if (panel) panel.remove();
+}
 </script>
 </body>
 </html>

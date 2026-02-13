@@ -59,7 +59,7 @@ pub fn render_dimension<I: Io + 'static>(
         t_png.fetch_add(png_us, Ordering::Relaxed);
 
         let count = rendered.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if count % 50 == 0 || count == total {
+        if count.is_multiple_of(50) || count == total {
             info!("rendered {count}/{total} regions");
         }
     });
@@ -68,6 +68,9 @@ pub fn render_dimension<I: Io + 'static>(
     let render_ms = t_render.load(Ordering::Relaxed) / 1000;
     let png_ms = t_png.load(Ordering::Relaxed) / 1000;
     let total_ms = load_ms + render_ms + png_ms;
+    if total_ms == 0 {
+        return rendered.load(std::sync::atomic::Ordering::Relaxed);
+    }
     info!(
         "cpu-time breakdown: load={load_ms}ms ({:.0}%), render={render_ms}ms ({:.0}%), png={png_ms}ms ({:.0}%), total={total_ms}ms",
         load_ms as f64 / total_ms as f64 * 100.0,
@@ -89,7 +92,14 @@ pub fn render_dimension<I: Io + 'static>(
 pub fn needs_render<I: Io>(io: &I, region_path: &Path, tile_path: &Path) -> bool {
     let region_meta = match io.metadata(region_path) {
         Ok(m) => m,
-        Err(_) => return false,
+        Err(e) => {
+            warn!(
+                "could not read metadata for region {}: {}; forcing rerender",
+                region_path.display(),
+                e
+            );
+            return true;
+        }
     };
 
     if !io.exists(tile_path) {
@@ -126,7 +136,7 @@ pub fn filter_changed<I: Io>(
 
 fn save_png(path: &Path, data: &[u8], width: u32, height: u32) -> std::io::Result<()> {
     let file = std::fs::File::create(path)?;
-    let ref mut w = std::io::BufWriter::new(file);
+    let w = &mut std::io::BufWriter::new(file);
     let mut encoder = png::Encoder::new(w, width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
@@ -134,8 +144,75 @@ fn save_png(path: &Path, data: &[u8], width: u32, height: u32) -> std::io::Resul
     encoder.set_filter(png::FilterType::Sub);
     let mut writer = encoder
         .write_header()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        .map_err(std::io::Error::other)?;
     writer
         .write_image_data(data)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+        .map_err(std::io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::time::SystemTime;
+
+    use crate::io::{Clock, Decompress, FileMetadata, FileSystem, Io};
+
+    use super::needs_render;
+
+    struct MetadataErrorIo;
+
+    impl FileSystem for MetadataErrorIo {
+        fn read_file(&self, _path: &Path) -> io::Result<Vec<u8>> {
+            Err(io::Error::new(io::ErrorKind::NotFound, "unused"))
+        }
+
+        fn read_dir(&self, _path: &Path) -> io::Result<Vec<PathBuf>> {
+            Ok(Vec::new())
+        }
+
+        fn metadata(&self, path: &Path) -> io::Result<FileMetadata> {
+            if path == Path::new("/world/region/r.0.0.mca") {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "no access"))
+            } else {
+                Ok(FileMetadata {
+                    modified: SystemTime::UNIX_EPOCH,
+                    len: 0,
+                    is_dir: false,
+                })
+            }
+        }
+
+        fn exists(&self, _path: &Path) -> bool {
+            true
+        }
+    }
+
+    impl Clock for MetadataErrorIo {
+        fn now(&self) -> SystemTime {
+            SystemTime::UNIX_EPOCH
+        }
+    }
+
+    impl Decompress for MetadataErrorIo {
+        fn zlib_decompress(&self, _input: &[u8], _output: &mut Vec<u8>) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn gzip_decompress(&self, _input: &[u8], _output: &mut Vec<u8>) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Io for MetadataErrorIo {}
+
+    #[test]
+    fn needs_render_when_region_metadata_fails() {
+        let io = MetadataErrorIo;
+        assert!(needs_render(
+            &io,
+            Path::new("/world/region/r.0.0.mca"),
+            Path::new("/cache/r.0.0.png")
+        ));
+    }
 }
